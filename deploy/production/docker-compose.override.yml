@@ -1,0 +1,10 @@
+services:
+  casdoor:
+    expose:
+      - "${httpport:-8000}"
+    networks:
+      - net_internal
+
+networks:
+  net_internal:
+    external: true

@@ -1,0 +1,368 @@
+name: 自动构建与部署流水线
+
+on:
+  push:
+    branches:
+      - business_enhance
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: '部署环境'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - production
+          - test
+          - all
+      image_tag:
+        description: '镜像版本 Tag（留空则构建最新镜像部署）'
+        required: false
+        default: ''
+      use_cdn:
+        description: '部署时是否使用 CDN 版镜像'
+        required: false
+        default: true
+        type: boolean
+
+env:
+  GO_VERSION: "1.26.10"
+  ACR_REGISTRY: registry.cn-hangzhou.aliyuncs.com
+  ACR_NAMESPACE: cokapp
+
+jobs:
+  prepare:
+    name: 准备部署
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.check.outputs.targets }}
+      skip_build: ${{ steps.check.outputs.skip_build }}
+      build_standard: ${{ steps.check.outputs.build_standard }}
+    steps:
+      - name: 检出代码（用于变更检测）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - id: check
+        run: |
+          MSG="${{ github.event.head_commit.message }}"
+          ENV="${{ github.event.inputs.environment }}"
+          INPUT_TAG="${{ github.event.inputs.image_tag }}"
+          USE_CDN="${{ github.event.inputs.use_cdn }}"
+
+          TARGETS=""
+          add_target() {
+            [[ ",$TARGETS," == *",$1,"* ]] || TARGETS="${TARGETS:+$TARGETS,}$1"
+          }
+
+          if [[ "$ENV" == "all" || ( "$ENV" == "" && "$MSG" == *"#deploy"* && "$MSG" != *"#deploy_"* ) ]]; then
+            add_target production; add_target test
+          elif [[ "$ENV" == "production" || "$ENV" == "test" ]]; then
+            add_target "$ENV"
+          fi
+
+          [[ "$MSG" == *"#deploy_production"* ]] && add_target production
+          [[ "$MSG" == *"#deploy_test"* ]]       && add_target test
+
+          TARGETS="$TARGETS" python3 -c 'import os,json;v=os.environ["TARGETS"];print("targets="+json.dumps([x for x in v.split(",") if x]))' >> "$GITHUB_OUTPUT"
+
+          # 手动指定 image_tag 时直接跳过构建；否则检测是否仅修改了部署/文档/CI 文件
+          SKIP_BUILD="false"
+          if [[ -n "$INPUT_TAG" ]]; then
+            SKIP_BUILD="true"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" != refs/tags/* ]]; then
+            BEFORE="${{ github.event.before }}"
+            if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              CHANGED_FILES=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+            else
+              CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "")
+            fi
+
+            if [[ -n "$CHANGED_FILES" ]]; then
+              CODE_CHANGED=$(echo "$CHANGED_FILES" | grep -vE '^(deploy/|\.github/|docs/|[^/]*\.md$)' || true)
+              if [[ -z "$CODE_CHANGED" ]]; then
+                echo "仅检测到部署配置/文档/工作流变更，跳过前后端镜像构建"
+                SKIP_BUILD="true"
+              fi
+            fi
+          fi
+          echo "skip_build=$SKIP_BUILD" >> "$GITHUB_OUTPUT"
+
+          # 默认仅构建部署所需的 CDN 镜像，避免 Dockerfile 重复执行前端构建；仅当显式选择非 CDN 或打 tag 发布时构建标准镜像
+          if [[ "$USE_CDN" == "false" || "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "build_standard=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_standard=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  frontend:
+    name: 构建前端并上传 CDN
+    needs: prepare
+    runs-on: ubuntu-latest
+    if: needs.prepare.outputs.skip_build != 'true'
+    outputs:
+      deploy_tag: ${{ steps.deploy_tag.outputs.unique_tag }}
+      git_tag: ${{ steps.deploy_tag.outputs.git_tag }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 确定构建版本 Tag
+        id: deploy_tag
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          EXACT_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || echo "")
+          DEPLOY_ID="$(openssl rand -hex 4)"
+          echo "unique_tag=${DEPLOY_ID}" >> "$GITHUB_OUTPUT"
+          echo "git_tag=${EXACT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 部署元数据"
+            echo "- Deploy ID: \`${DEPLOY_ID}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Short SHA: \`${SHORT_SHA}\`"
+            echo "- Git Tag: \`${EXACT_TAG:-<none>}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 缓存前端构建产物（web/** 未变更时直接复用）
+        id: web_cache
+        uses: actions/cache@v4
+        with:
+          path: ./web/build
+          key: web-build-${{ hashFiles('web/**') }}
+
+      - uses: actions/setup-node@v4
+        if: steps.web_cache.outputs.cache-hit != 'true'
+        with:
+          node-version: 24
+          cache: "yarn"
+          cache-dependency-path: ./web/yarn.lock
+
+      - name: 安装依赖并构建前端
+        if: steps.web_cache.outputs.cache-hit != 'true'
+        working-directory: ./web
+        run: |
+          yarn install --frozen-lockfile
+          yarn typecheck
+          NODE_OPTIONS="--max-old-space-size=4096" CI=false yarn run build
+
+      - name: 检查是否配置 CDN
+        id: cdn_check
+        if: steps.web_cache.outputs.cache-hit != 'true'
+        env:
+          PROVIDER_CLIENT_ID: ${{ secrets.PROVIDER_CLIENT_ID }}
+        run: |
+          if [[ -n "$PROVIDER_CLIENT_ID" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.web_cache.outputs.cache-hit != 'true' && steps.cdn_check.outputs.enabled == 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: ./go.mod
+
+      - name: 上传静态资源到 CDN
+        if: steps.web_cache.outputs.cache-hit != 'true' && steps.cdn_check.outputs.enabled == 'true'
+        env:
+          BUILD_VERSION: ${{ steps.deploy_tag.outputs.unique_tag }}
+          CDN_DOMAIN: ${{ vars.CDN_DOMAIN }}
+          PROVIDER_OWNER: ${{ vars.PROVIDER_OWNER || 'admin' }}
+          PROVIDER_NAME: ${{ vars.PROVIDER_NAME || 'qiniu' }}
+          PROVIDER_CATEGORY: ${{ vars.PROVIDER_CATEGORY || 'Storage' }}
+          PROVIDER_TYPE: ${{ vars.PROVIDER_TYPE || 'Qiniu Cloud Kodo' }}
+          PROVIDER_CLIENT_ID: ${{ secrets.PROVIDER_CLIENT_ID }}
+          PROVIDER_CLIENT_SECRET: ${{ secrets.PROVIDER_CLIENT_SECRET }}
+          PROVIDER_REGION_ID: ${{ vars.PROVIDER_REGION_ID || 'huanan' }}
+          PROVIDER_BUCKET: ${{ vars.PROVIDER_BUCKET }}
+          PROVIDER_ENDPOINT: ${{ vars.PROVIDER_ENDPOINT }}
+          PROVIDER_CONTENT: ${{ vars.PROVIDER_CONTENT }}
+          PROVIDER_CERT: ${{ vars.PROVIDER_CERT }}
+          PROVIDER_PATH_PREFIX: ${{ vars.PROVIDER_PATH_PREFIX }}
+        run: go test -v -run TestCdn ./deployment
+
+      - name: 上传前端构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-build-cdn
+          path: ./web/build
+
+  build:
+    name: 构建并推送镜像
+    needs: [prepare, frontend]
+    runs-on: ubuntu-latest
+    if: needs.prepare.outputs.skip_build != 'true' && needs.frontend.result == 'success'
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 下载前端构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: web-build-cdn
+          path: ./web-build-cdn
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录阿里云镜像仓库
+        uses: aliyun/acr-login@v1
+        with:
+          login-server: https://${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ALIYUN_ACR_USERNAME }}
+          password: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+
+      - name: 构建并推送 CDN 镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./deploy/Dockerfile.cdn
+          target: STANDARD
+          platforms: linux/amd64
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.frontend.outputs.git_tag || needs.frontend.outputs.deploy_tag }}
+            com.cokapp.deploy.id=${{ needs.frontend.outputs.deploy_tag }}
+            com.cokapp.git.ref=${{ github.ref }}
+          build-args: |
+            VERSION=${{ needs.frontend.outputs.git_tag || needs.frontend.outputs.deploy_tag }}
+          tags: |
+            ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/casdoor:${{ needs.frontend.outputs.deploy_tag }}-cdn
+            ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/casdoor:latest-cdn
+            ${{ needs.frontend.outputs.git_tag != '' && format('{0}/{1}/casdoor:{2}-cdn', env.ACR_REGISTRY, env.ACR_NAMESPACE, needs.frontend.outputs.git_tag) || '' }}
+
+      - name: 构建并推送标准镜像
+        if: needs.prepare.outputs.build_standard == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: STANDARD
+          platforms: linux/amd64
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.frontend.outputs.git_tag || needs.frontend.outputs.deploy_tag }}
+            com.cokapp.deploy.id=${{ needs.frontend.outputs.deploy_tag }}
+            com.cokapp.git.ref=${{ github.ref }}
+          build-args: |
+            VERSION=${{ needs.frontend.outputs.git_tag || needs.frontend.outputs.deploy_tag }}
+          tags: |
+            ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/casdoor:${{ needs.frontend.outputs.deploy_tag }}
+            ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/casdoor:latest
+            ${{ needs.frontend.outputs.git_tag != '' && format('{0}/{1}/casdoor:{2}', env.ACR_REGISTRY, env.ACR_NAMESPACE, needs.frontend.outputs.git_tag) || '' }}
+
+  deploy:
+    name: 部署 (${{ matrix.env }})
+    needs: [prepare, frontend, build]
+    if: needs.prepare.outputs.targets != '[]' && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    strategy:
+      matrix:
+        env: ${{ fromJson(needs.prepare.outputs.targets) }}
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码（仅取部署配置）
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            deploy
+          sparse-checkout-cone-mode: false
+
+      - name: 设置部署变量
+        id: vars
+        run: |
+          if [[ "${{ matrix.env }}" == "production" ]]; then
+            echo "host=qc.cokapp.com" >> "$GITHUB_OUTPUT"
+            echo "port=22"            >> "$GITHUB_OUTPUT"
+            echo "user=cokapp"        >> "$GITHUB_OUTPUT"
+          else
+            echo "host=h.cokapp.com"  >> "$GITHUB_OUTPUT"
+            echo "port=1522"          >> "$GITHUB_OUTPUT"
+            echo "user=root"          >> "$GITHUB_OUTPUT"
+          fi
+
+          INPUT_TAG="${{ github.event.inputs.image_tag }}"
+          BUILD_TAG="${{ needs.frontend.outputs.deploy_tag }}"
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ -n "$BUILD_TAG" ]]; then
+            TAG="$BUILD_TAG"
+          else
+            TAG="latest"
+          fi
+
+          USE_CDN="${{ github.event.inputs.use_cdn }}"
+          if [[ "$USE_CDN" != "false" && "$TAG" != *-cdn ]]; then
+            TAG="${TAG}-cdn"
+          fi
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 复制配置文件到服务器
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_CI }}
+          DEPLOY_ENV: ${{ matrix.env }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ci
+          chmod 600 ~/.ssh/id_ci
+          trap 'rm -f ~/.ssh/id_ci' EXIT
+
+          HOST="${{ steps.vars.outputs.host }}"
+          PORT="${{ steps.vars.outputs.port }}"
+          USER="${{ steps.vars.outputs.user }}"
+          SSH_OPTS=(-i ~/.ssh/id_ci -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+
+          ssh "${SSH_OPTS[@]}" -p "$PORT" "${USER}@${HOST}" "mkdir -p ~/autodeploy/casdoor"
+
+          scp "${SSH_OPTS[@]}" -P "$PORT" \
+            "deploy/docker-compose.yml" \
+            "deploy/${DEPLOY_ENV}/docker-compose.override.yml" \
+            "deploy/deploy.sh" \
+            "${USER}@${HOST}:autodeploy/casdoor/"
+
+          ssh "${SSH_OPTS[@]}" -p "$PORT" "${USER}@${HOST}" "chmod +x ~/autodeploy/casdoor/deploy.sh"
+
+          if [[ -f "deploy/${DEPLOY_ENV}/.env" ]]; then
+            if ssh "${SSH_OPTS[@]}" -p "$PORT" "${USER}@${HOST}" "test -f ~/autodeploy/casdoor/.env"; then
+              echo "服务器已存在 .env，跳过上传（不覆盖）"
+            else
+              rc=$?
+              if [[ "$rc" -ne 1 ]]; then
+                exit "$rc"
+              fi
+              echo "首次部署，上传初始 .env..."
+              scp "${SSH_OPTS[@]}" -P "$PORT" "deploy/${DEPLOY_ENV}/.env" "${USER}@${HOST}:autodeploy/casdoor/.env"
+            fi
+          fi
+
+      - name: 通过 SSH 部署到服务器（镜像 Tag：${{ steps.vars.outputs.image_tag }}）
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_NAME: ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/casdoor:${{ steps.vars.outputs.image_tag }}
+          ALIYUN_ACR_USERNAME: ${{ secrets.ALIYUN_ACR_USERNAME }}
+          ALIYUN_ACR_PASSWORD: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+        with:
+          host: ${{ steps.vars.outputs.host }}
+          port: ${{ steps.vars.outputs.port }}
+          username: ${{ steps.vars.outputs.user }}
+          key: ${{ secrets.SSH_PRIVATE_CI }}
+          envs: IMAGE_NAME,ALIYUN_ACR_USERNAME,ALIYUN_ACR_PASSWORD
+          script_path: deploy/deploy.sh

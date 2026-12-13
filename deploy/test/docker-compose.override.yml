@@ -1,0 +1,4 @@
+services:
+  casdoor:
+    ports:
+      - "${HTTP_PORT:-8000}:${httpport:-8000}"

@@ -17,6 +17,7 @@ package deployment
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -27,6 +28,10 @@ import (
 )
 
 func deployStaticFiles(provider *object.Provider) {
+	deployStaticFilesWithVersion(provider, "")
+}
+
+func deployStaticFilesWithVersion(provider *object.Provider, buildVersion string) {
 	certificate := ""
 	if provider.Category == "Storage" && provider.Type == "Casdoor" {
 		cert, err := object.GetCertEx(util.GetId(provider.Owner, provider.Cert))
@@ -48,29 +53,41 @@ func deployStaticFiles(provider *object.Provider) {
 
 	// Vite emits every hashed chunk and stylesheet into one "assets" directory,
 	// where create-react-app used to split them into static/js and static/css.
-	uploadFolder(storageProvider)
-	updateHtml(provider.Domain)
+	assetsPrefix := buildAssetsDir
+	if provider.PathPrefix != "" || buildVersion != "" {
+		assetsPrefix = path.Join(strings.Trim(provider.PathPrefix, "/"), strings.Trim(buildVersion, "/"), buildAssetsDir)
+	}
+
+	uploadFolder(storageProvider, assetsPrefix)
+
+	domainBase := strings.TrimRight(provider.Domain, "/") + "/"
+	if assetsPrefix != buildAssetsDir {
+		prefixDir := strings.TrimSuffix(assetsPrefix, buildAssetsDir)
+		domainBase = strings.TrimRight(provider.Domain, "/") + "/" + strings.TrimLeft(prefixDir, "/")
+	}
+	updateHtml(domainBase)
 }
 
 const buildAssetsDir = "assets"
 
-func uploadFolder(storageProvider oss.StorageInterface) {
-	path := fmt.Sprintf("../web/build/%s/", buildAssetsDir)
-	filenames := util.ListFiles(path)
+func uploadFolder(storageProvider oss.StorageInterface, objectPrefix string) {
+	localDir := fmt.Sprintf("../web/build/%s/", buildAssetsDir)
+	filenames := util.ListFiles(localDir)
 
 	for _, filename := range filenames {
-		file, err := os.Open(filepath.Clean(path + filename))
+		file, err := os.Open(filepath.Clean(localDir + filename))
 		if err != nil {
 			panic(err)
 		}
 
-		objectKey := fmt.Sprintf("%s/%s", buildAssetsDir, filename)
+		objectKey := fmt.Sprintf("%s/%s", strings.Trim(objectPrefix, "/"), filename)
 		_, err = storageProvider.Put(objectKey, file)
+		file.Close()
 		if err != nil {
 			panic(err)
 		}
 
-		fmt.Printf("Uploaded [%s] to [%s]\n", path+filename, objectKey)
+		fmt.Printf("Uploaded [%s] to [%s]\n", localDir+filename, objectKey)
 	}
 }
 

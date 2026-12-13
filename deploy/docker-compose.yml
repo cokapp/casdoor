@@ -1,0 +1,10 @@
+services:
+  casdoor:
+    image: ${IMAGE_NAME}
+    container_name: casdoor
+    restart: always
+    env_file:
+      - path: ./.env
+        required: false
+    volumes:
+      - ./logs:/logs:rw
