@@ -163,6 +163,7 @@ func (c *ApiController) DeleteProduct() {
 // @Param   userName       query    string  false  "The username to buy product for (admin only)"
 // @Param   paymentEnv     query    string  false  "The payment environment"
 // @Param   customPrice    query    number  false  "Custom price for recharge products"
+// @Param   body           body     object.BuyProductBody  false  "The remark of the payment"
 // @Success 200 {object} controllers.Response The Response object
 // @router /buy-product [post]
 func (c *ApiController) BuyProduct() {
@@ -179,6 +180,15 @@ func (c *ApiController) BuyProduct() {
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
+	}
+
+	var buyProductBody object.BuyProductBody
+	if len(c.Ctx.Input.RequestBody) > 0 {
+		bodyError := json.Unmarshal(c.Ctx.Input.RequestBody, &buyProductBody)
+		if bodyError != nil {
+			c.ResponseError(bodyError.Error())
+			return
+		}
 	}
 
 	pricingName := c.Ctx.Input.Query("pricingName")
@@ -220,7 +230,7 @@ func (c *ApiController) BuyProduct() {
 
 	couponCode := c.Ctx.Input.Query("couponCode")
 
-	payment, attachInfo, err := object.BuyProduct(id, user, providerName, pricingName, planName, host, paymentEnv, customPrice, c.GetAcceptLanguage(), couponCode)
+	payment, attachInfo, err := object.BuyProduct(id, user, providerName, pricingName, planName, host, paymentEnv, customPrice, c.GetAcceptLanguage(), couponCode, buyProductBody.Remark)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return

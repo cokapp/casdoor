@@ -51,6 +51,7 @@ export default function PaymentEditPage() {
       options: () => STATES.map((item) => ({value: item, label: i18next.t(`payment:${item}`)})),
     },
     {type: "text", name: "message", labelKey: "payment:Message"},
+    {type: "text", name: "remark", labelKey: "payment:Remark"},
     {
       type: "select",
       name: "invoiceType",

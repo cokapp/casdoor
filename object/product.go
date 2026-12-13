@@ -40,6 +40,8 @@ type Product struct {
 	DisableCustomRecharge bool      `json:"disableCustomRecharge"`
 	Providers             []string  `xorm:"varchar(255)" json:"providers"`
 	SuccessUrl            string    `xorm:"varchar(1000)" json:"successUrl"`
+	ReturnUrl             string    `xorm:"varchar(1000)" json:"returnUrl"`
+	ReturnType            string    `xorm:"varchar(100)" json:"returnType"`
 
 	State string `xorm:"varchar(100)" json:"state"`
 
@@ -259,7 +261,7 @@ func (product *Product) getProvider(providerName string) (*Provider, error) {
 	return provider, nil
 }
 
-func BuyProduct(id string, user *User, providerName, pricingName, planName, host, paymentEnv string, customPrice float64, lang string, couponCode string) (payment *Payment, attachInfo map[string]interface{}, err error) {
+func BuyProduct(id string, user *User, providerName, pricingName, planName, host, paymentEnv string, customPrice float64, lang string, couponCode string, remark ...string) (payment *Payment, attachInfo map[string]interface{}, err error) {
 	owner, productName, err := util.GetOwnerAndNameFromIdWithError(id)
 	if err != nil {
 		return nil, nil, err
@@ -276,7 +278,7 @@ func BuyProduct(id string, user *User, providerName, pricingName, planName, host
 		return nil, nil, err
 	}
 
-	return PayOrder(providerName, host, paymentEnv, order, nil, lang)
+	return PayOrder(providerName, host, paymentEnv, order, nil, lang, remark...)
 }
 
 func ExtendProductWithProviders(product *Product) error {
@@ -334,6 +336,10 @@ func UpdateProductForPlan(plan *Plan, product *Product) {
 	product.Price = plan.Price
 	product.Currency = plan.Currency
 	product.Providers = plan.PaymentProviders
+}
+
+type BuyProductBody struct {
+	Remark string `json:"remark"`
 }
 
 func getOrderProducts(owner string, productNames []string) ([]Product, error) {

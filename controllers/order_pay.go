@@ -128,7 +128,15 @@ func (c *ApiController) PayOrder() {
 		autoRenew = &value
 	}
 
-	payment, attachInfo, err := object.PayOrder(providerName, host, paymentEnv, order, autoRenew, c.GetAcceptLanguage())
+	var buyProductBody object.BuyProductBody
+	if len(c.Ctx.Input.RequestBody) > 0 {
+		if bodyError := json.Unmarshal(c.Ctx.Input.RequestBody, &buyProductBody); bodyError != nil {
+			c.ResponseError(bodyError.Error())
+			return
+		}
+	}
+
+	payment, attachInfo, err := object.PayOrder(providerName, host, paymentEnv, order, autoRenew, c.GetAcceptLanguage(), buyProductBody.Remark)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return

@@ -49,6 +49,7 @@ export default function PaymentResultPage() {
   const owner = params.organizationName ?? params.owner ?? "";
   const pricingName = params.pricingName ?? "";
   const subscriptionName = search.get("subscription");
+  const source = search.get("source");
 
   const [paymentName, setPaymentName] = React.useState(params.paymentName ?? "");
   const [payment, setPayment] = React.useState<any>(null);
@@ -83,6 +84,45 @@ export default function PaymentResultPage() {
     };
   }, [owner, pricingName, subscriptionName]);
 
+  const goToPaymentUrl = React.useCallback((p: any) => {
+    if (!p?.returnUrl) {
+      navigate(`/orders/${p.owner}/${p.order}/pay`);
+      return;
+    }
+    try {
+      const returnUrl = new URL(p.returnUrl);
+      const urlParams = new URLSearchParams(returnUrl.search);
+      urlParams.set("owner", p.owner);
+      urlParams.set("paymentName", p.name);
+      returnUrl.search = urlParams.toString();
+      Setting.goToLink(returnUrl.toString());
+    } catch {
+      Setting.goToLink(p.returnUrl);
+    }
+  }, [navigate]);
+
+  const processAutoReturn = React.useCallback((p: any) => {
+    // only auto return from pay callback
+    if (source !== "pay") {
+      return;
+    }
+    const {state, returnType} = p;
+    if (returnType === "autoClose") {
+      window.close();
+      return;
+    }
+    if (state === "Paid") {
+      if (returnType === "paidAutoRedirect") {
+        goToPaymentUrl(p);
+        return;
+      }
+      if (returnType === "paidAutoClose") {
+        window.close();
+        return;
+      }
+    }
+  }, [source, goToPaymentUrl]);
+
   React.useEffect(() => {
     if (!owner || !paymentName) {
       return;
@@ -100,6 +140,7 @@ export default function PaymentResultPage() {
           return;
         }
         const next = res.data;
+        processAutoReturn(next);
         setPayment(next);
 
         if (next.state === "Created") {
@@ -124,7 +165,7 @@ export default function PaymentResultPage() {
         window.clearTimeout(timer);
       }
     };
-  }, [owner, paymentName, nonce, account]);
+  }, [owner, paymentName, nonce, account, processAutoReturn]);
 
   if (payment === null) {
     return <Loading />;
@@ -140,7 +181,14 @@ export default function PaymentResultPage() {
 
   const actions = (
     <>
-      <Button onClick={goToViewOrder}>{i18next.t("order:View Order")}</Button>
+      {payment.returnUrl ? (
+        <Button onClick={() => goToPaymentUrl(payment)}>
+          {i18next.t("payment:Return to Website")}
+        </Button>
+      ) : null}
+      <Button variant={payment.returnUrl ? "outline" : "default"} onClick={goToViewOrder}>
+        {i18next.t("order:View Order")}
+      </Button>
       <Button variant="outline" onClick={() => navigate("/orders")}>
         {i18next.t("order:Return to Order List")}
       </Button>

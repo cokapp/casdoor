@@ -17,6 +17,7 @@ package object
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"strings"
 
 	"github.com/beego/beego/v2/core/logs"
@@ -215,7 +216,11 @@ func getOrderProvider(products []Product, providerName string) (*Provider, error
 	return provider, nil
 }
 
-func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bool, lang string) (payment *Payment, attachInfo map[string]interface{}, err error) {
+func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bool, lang string, remark ...string) (payment *Payment, attachInfo map[string]interface{}, err error) {
+	paymentRemark := ""
+	if len(remark) > 0 {
+		paymentRemark = remark[0]
+	}
 	if order.State != "Created" {
 		return nil, nil, fmt.Errorf("cannot pay for order: %s, current state is %s", order.GetId(), order.State)
 	}
@@ -267,7 +272,7 @@ func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bo
 	paymentName := fmt.Sprintf("payment_%v", util.GenerateTimeId())
 
 	originFrontend, originBackend := GetOriginFromHost(host)
-	returnUrl := fmt.Sprintf("%s/payments/%s/%s/result", originFrontend, owner, paymentName)
+	returnUrl := fmt.Sprintf("%s/payments/%s/%s/result?source=pay", originFrontend, owner, paymentName)
 	notifyUrl := fmt.Sprintf("%s/api/notify-payment/%s/%s", originBackend, owner, paymentName)
 
 	orderProductInfos := order.ProductInfos
@@ -328,6 +333,19 @@ func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bo
 	if baseProduct.SuccessUrl != "" {
 		returnUrl = fmt.Sprintf("%s?transactionOwner=%s&transactionName=%s", baseProduct.SuccessUrl, owner, paymentName)
 	}
+	if baseProduct.ReturnType == "directRedirect" && baseProduct.ReturnUrl != "" {
+		// give some useful callback parameter to ReturnUrl
+		returnUrl = baseProduct.ReturnUrl
+		parsedURL, err := url.Parse(returnUrl)
+		// when err != nil, just use original returnUrl
+		if err == nil {
+			params := parsedURL.Query()
+			params.Set("owner", owner)
+			params.Set("paymentName", paymentName)
+			parsedURL.RawQuery = params.Encode()
+			returnUrl = parsedURL.String()
+		}
+	}
 
 	displayNames := make([]string, len(products))
 	descriptions := make([]string, len(products))
@@ -385,6 +403,8 @@ func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bo
 		Detail:              reqProductDescription,
 		Currency:            order.Currency,
 		Price:               order.Price,
+		ReturnUrl:           baseProduct.ReturnUrl,
+		ReturnType:          baseProduct.ReturnType,
 
 		User:       user.Name,
 		Order:      order.Name,
@@ -392,6 +412,7 @@ func PayOrder(providerName, host, paymentEnv string, order *Order, autoRenew *bo
 		SuccessUrl: returnUrl,
 		State:      pp.PaymentStateCreated,
 		OutOrderId: payResp.OrderId,
+		Remark:     paymentRemark,
 	}
 
 	if provider.Type == "Balance" {

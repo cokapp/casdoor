@@ -72,6 +72,19 @@ export default function ProductEditPage() {
       when: (ctx) => !!ctx.record.isRecharge,
     },
     {type: "text", name: "successUrl", labelKey: "product:Success URL"},
+    {type: "text", name: "returnUrl", labelKey: "product:Return URL"},
+    {
+      type: "select",
+      name: "returnType",
+      labelKey: "product:Return Type",
+      options: () => [
+        {value: "manualRedirect", label: i18next.t("product:Return Type - manualRedirect")},
+        {value: "directRedirect", label: i18next.t("product:Return Type - directRedirect")},
+        {value: "paidAutoRedirect", label: i18next.t("product:Return Type - paidAutoRedirect")},
+        {value: "paidAutoClose", label: i18next.t("product:Return Type - paidAutoClose")},
+        {value: "autoClose", label: i18next.t("product:Return Type - autoClose")},
+      ],
+    },
     {
       type: "custom",
       name: "properties",
